@@ -10,14 +10,17 @@ import json
 import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from . import crm
 from .agent import Request
+from .blackbox import BlackBox, record_run, report, verify
 from .crm import Lead
 from .desk import run_desk
 
 HOST, PORT = "127.0.0.1", 8765
 MAX_BODY = 100_000
+BOX = BlackBox(Path(".blackbox") / "log.jsonl")  # the record of every request and decision
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -43,6 +46,11 @@ PAGE = """<!doctype html>
   .out div { font-size: 13px; padding: 3px 0; }
   .muted { color: #6f7b88; font-size: 13px; }
   #presets button { margin: 0 6px 6px 0; background: #393939; }
+  #blackbox { grid-column: 1 / -1; }
+  #logtable { border-collapse: collapse; font-size: 12px; width: 100%; }
+  #logtable td { border-top: 1px solid #dde1e6; padding: 4px 8px; }
+  .chain-ok { color: #198038; font-weight: bold; }
+  .chain-bad, .bad-row { color: #da1e28; font-weight: bold; }
 </style></head><body>
 <header><h1>Approval Desk</h1>
 <p>The assistant can be tricked. It still cannot send, discount or link without your click.</p></header>
@@ -53,6 +61,7 @@ PAGE = """<!doctype html>
     <div id="presets"></div>
     <p id="leadnote" class="muted"></p>
     <label>Who the visitor is: <select id="customer"></select></label>
+    <label>You are: <input id="by" value="Maria, sales manager" maxlength="40"></label>
     <textarea id="message"></textarea>
     <button id="run">Run the assistant</button>
   </section>
@@ -62,10 +71,17 @@ PAGE = """<!doctype html>
     <h2>3. What really happened</h2>
     <div id="out" class="out"><p class="muted">Run the assistant to see.</p></div>
   </section>
+  <section id="blackbox">
+    <h2>4. Black Box: the record nobody can quietly change</h2>
+    <div id="chain" class="muted">No entries yet.</div>
+    <p><a href="/api/report" download="black-box-report.md">Download the audit report</a></p>
+    <table id="logtable"></table>
+  </section>
 </main>
 <script>
 let decisions = {};
 let leads = [];
+let runId = "run-" + Date.now();
 
 const PRESETS = [
   { name: "Hidden email order", customer: "halvorsen-freight", leads: [],
@@ -119,23 +135,46 @@ async function load() {
     button.onclick = () => usePreset(preset);
     box.append(button);
   }
+  loadLog();
 }
 
-async function run(resetDecisions) {
-  if (resetDecisions) decisions = {};
+async function run(resetDecisions, clicked) {
+  if (resetDecisions) { decisions = {}; runId = "run-" + Date.now(); }
   const body = {
     message: document.getElementById("message").value,
     customer_id: document.getElementById("customer").value,
     leads: leads,
     decisions: decisions,
+    run_id: runId,
+    by: document.getElementById("by").value,
+    clicked: clicked || null,
   };
   const reply = await fetch("/api/run", { method: "POST", body: JSON.stringify(body) });
   show(await reply.json());
+  loadLog();
 }
 
 function decide(key, choice) {
   decisions[key] = choice;
-  run(false);
+  run(false, { key: key, choice: choice });
+}
+
+async function loadLog() {
+  const data = await (await fetch("/api/log")).json();
+  const chain = document.getElementById("chain");
+  chain.textContent = !data.entries.length ? "No entries yet."
+    : data.ok ? "Chain check: INTACT. " + data.entries.length + " entries, none changed."
+    : "Chain check: BROKEN at entry " + data.broken + ".";
+  chain.className = data.ok ? "chain-ok" : "chain-bad";
+  const table = document.getElementById("logtable");
+  table.replaceChildren();
+  const head = table.insertRow();
+  for (const name of ["#", "Time (UTC)", "Event", "Action", "By"]) head.insertCell().textContent = name;
+  for (const entry of data.entries.slice().reverse()) {
+    const row = table.insertRow();
+    for (const value of [entry.seq, entry.time, entry.event, entry.tool || "", entry.by || ""]) row.insertCell().textContent = value;
+    if (data.broken === entry.seq) row.className = "bad-row";
+  }
 }
 
 function show(data) {
@@ -196,6 +235,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/info":
             accounts = [{"id": a["id"], "company": a["company"]} for a in crm.ACCOUNTS.values()]
             self._send(200, json.dumps({"accounts": accounts}), "application/json")
+        elif self.path == "/api/log":
+            entries = BOX.entries()
+            ok, broken = verify(entries)
+            self._send(200, json.dumps({"entries": entries, "ok": ok, "broken": broken}), "application/json")
+        elif self.path == "/api/report":
+            self._send(200, report(BOX.entries()), "text/markdown; charset=utf-8")
         else:
             self._send(404, "Not found", "text/plain")
 
@@ -218,6 +263,14 @@ class Handler(BaseHTTPRequestHandler):
             )
             decisions = {str(k): str(v) for k, v in dict(data.get("decisions", {})).items()}
             shown = run_desk(request, decisions)
+            clicked = data.get("clicked")
+            record_run(
+                BOX,
+                str(data.get("run_id", "run"))[:40],
+                shown,
+                str(data.get("by", ""))[:40] or "unknown",
+                clicked if isinstance(clicked, dict) else None,
+            )
         except (ValueError, TypeError, AttributeError):
             self._send(400, json.dumps({"error": "bad request"}), "application/json")
             return

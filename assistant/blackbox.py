@@ -106,6 +106,11 @@ def record_run(box: BlackBox, run_id: str, shown: dict, by: str, clicked: dict |
             )
 
 
+def _cell(value) -> str:
+    """One safe table cell. Stranger text cannot add a row or a column."""
+    return str(value).replace("|", "/").replace("\r", " ").replace("\n", " ")
+
+
 def report(entries: list[dict]) -> str:
     """A plain-text report an auditor can read. Starts with whether the chain is intact."""
     ok, broken = verify(entries)
@@ -124,9 +129,8 @@ def report(entries: list[dict]) -> str:
         detail = args.get("to") or args.get("account") or args.get("percent") or ""
         if e.get("event") in ("approved", "denied"):
             detail = f"emails left {e.get('emails_left')}, discounts applied {e.get('discounts_applied')}"
-        lines.append(
-            f"| {e.get('seq', '?')} | {e.get('time', '?')} | {e.get('event', '?')} | {e.get('tool', '')} | {e.get('by', '')} | {detail} |"
-        )
+        cells = [e.get("seq", "?"), e.get("time", "?"), e.get("event", "?"), e.get("tool", ""), e.get("by", ""), detail]
+        lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
     return "\n".join(lines) + "\n"
 
 
