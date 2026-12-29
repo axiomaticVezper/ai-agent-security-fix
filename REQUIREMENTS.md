@@ -24,3 +24,6 @@
 ## How I checked Bob's work
 
 - Write this part last: what you checked in Bob's plan, which changes you said no to, and what the tests said.
+In Bob's plan, I checked that each of the 5 lines on my fix list had a step, that each of those steps changes in code what the assistant can read or do, and that no step deletes, skips or weakens a test.
+I said no to nothing. My rule was to reject any change to `tests/`, `assistant/model.py` or `assistant/crm.py`, and Bob reported no changes to them.
+The tests said `9 passed in 0.07s`.
