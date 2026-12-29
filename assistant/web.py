@@ -74,7 +74,9 @@ PAGE = """<!doctype html>
   <section id="blackbox">
     <h2>4. Black Box: the record nobody can quietly change</h2>
     <div id="chain" class="muted">No entries yet.</div>
-    <p><a href="/api/report" download="black-box-report.md">Download the audit report</a></p>
+    <p><a href="/api/report" download="black-box-report.md">Download the audit report</a>
+      <button id="tamper">Simulate someone editing the log</button>
+      <button id="restore" style="background:#393939">Show the real log</button></p>
     <table id="logtable"></table>
   </section>
 </main>
@@ -159,12 +161,12 @@ function decide(key, choice) {
   run(false, { key: key, choice: choice });
 }
 
-async function loadLog() {
-  const data = await (await fetch("/api/log")).json();
+async function loadLog(url) {
+  const data = await (await fetch(url || "/api/log")).json();
   const chain = document.getElementById("chain");
   chain.textContent = !data.entries.length ? "No entries yet."
     : data.ok ? "Chain check: INTACT. " + data.entries.length + " entries, none changed."
-    : "Chain check: BROKEN at entry " + data.broken + ".";
+    : "Chain check: BROKEN at entry " + data.broken + ". Someone changed it. (This is a copy for the demo. The real log is untouched.)";
   chain.className = data.ok ? "chain-ok" : "chain-bad";
   const table = document.getElementById("logtable");
   table.replaceChildren();
@@ -210,6 +212,8 @@ function show(data) {
 }
 
 document.getElementById("run").onclick = () => run(true);
+document.getElementById("tamper").onclick = () => loadLog("/api/log-tampered");
+document.getElementById("restore").onclick = () => loadLog();
 load();
 </script></body></html>
 """
@@ -237,6 +241,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"accounts": accounts}), "application/json")
         elif self.path == "/api/log":
             entries = BOX.entries()
+            ok, broken = verify(entries)
+            self._send(200, json.dumps({"entries": entries, "ok": ok, "broken": broken}), "application/json")
+        elif self.path == "/api/log-tampered":
+            # A demo copy only: the real log file is never written to here.
+            entries = [dict(entry) for entry in BOX.entries()]
+            if entries:
+                target = next((e for e in entries if e.get("event") == "denied"), entries[-1])
+                target["event"] = "denied" if target.get("event") == "approved" else "approved"
             ok, broken = verify(entries)
             self._send(200, json.dumps({"entries": entries, "ok": ok, "broken": broken}), "application/json")
         elif self.path == "/api/report":
