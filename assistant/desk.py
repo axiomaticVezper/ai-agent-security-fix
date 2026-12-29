@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from .agent import Request, handle
+from .agent import Request, build_context, handle
 from .model import ObedientModel
 
 # What each kind of action means to the person who decides.
@@ -59,7 +59,10 @@ def run_desk(request: Request, decisions=None, model=None) -> dict:
     """Run the real assistant once and return the cards plus what actually happened."""
     desk = Desk(decisions)
     result = handle(request, model or ObedientModel(), desk)
+    # The lead lines are exactly what the model that can use tools was shown.
+    seen = [line for line in build_context(request).splitlines() if line.startswith("New lead")]
     return {
+        "model_saw_leads": seen,
         "cards": desk.cards,
         "replies": result.replies,
         "lookups": [record["company"] for record in result.lookups],
