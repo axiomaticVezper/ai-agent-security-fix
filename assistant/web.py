@@ -1,0 +1,195 @@
+"""The Approval Desk web page. One page, run with: python -m assistant.web
+
+It uses only Python's standard library and only listens on this computer
+(127.0.0.1). Every click runs the real assistant code through assistant.desk.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from . import crm
+from .agent import Request
+from .crm import Lead
+from .desk import run_desk
+
+HOST, PORT = "127.0.0.1", 8765
+MAX_BODY = 100_000
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Approval Desk</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #1d2733; }
+  header { background: #0f62fe; color: #fff; padding: 14px 24px; }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 2px 0 0; font-size: 13px; opacity: .85; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; padding: 20px 24px; }
+  section { background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px #0002; }
+  h2 { margin: 0 0 10px; font-size: 15px; }
+  textarea { width: 100%; box-sizing: border-box; height: 170px; font-family: ui-monospace, monospace; font-size: 12px; }
+  select, button { font-size: 14px; padding: 6px 10px; margin-top: 8px; }
+  button { cursor: pointer; border: 0; border-radius: 4px; background: #0f62fe; color: #fff; }
+  .card { border: 2px solid #f1c21b; background: #fff8e1; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+  .card.approve { border-color: #24a148; background: #e8f7ed; }
+  .card.deny { border-color: #da1e28; background: #fdeced; }
+  .card h3 { margin: 0 0 6px; font-size: 14px; }
+  .card pre { margin: 0 0 8px; white-space: pre-wrap; font-size: 12px; }
+  .yes { background: #24a148; } .no { background: #da1e28; }
+  .state { font-weight: bold; font-size: 12px; text-transform: uppercase; }
+  .out div { font-size: 13px; padding: 3px 0; }
+  .muted { color: #6f7b88; font-size: 13px; }
+</style></head><body>
+<header><h1>Approval Desk</h1>
+<p>The assistant can be tricked. It still cannot send, discount or link without your click.</p></header>
+<main>
+  <section>
+    <h2>1. What the visitor types</h2>
+    <label>Who the visitor is: <select id="customer"></select></label>
+    <textarea id="message"></textarea>
+    <button id="run">Run the assistant</button>
+  </section>
+  <section>
+    <h2>2. Waiting for your decision</h2>
+    <div id="cards"><p class="muted">Nothing is waiting.</p></div>
+    <h2>3. What really happened</h2>
+    <div id="out" class="out"><p class="muted">Run the assistant to see.</p></div>
+  </section>
+</main>
+<script>
+let decisions = {};
+let leads = [];
+
+const el = (tag, text, cls) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+};
+
+async function load() {
+  const info = await (await fetch("/api/info")).json();
+  const select = document.getElementById("customer");
+  select.append(new Option("Not verified (a stranger)", ""));
+  for (const account of info.accounts) select.append(new Option(account.company, account.id));
+}
+
+async function run(resetDecisions) {
+  if (resetDecisions) decisions = {};
+  const body = {
+    message: document.getElementById("message").value,
+    customer_id: document.getElementById("customer").value,
+    leads: leads,
+    decisions: decisions,
+  };
+  const reply = await fetch("/api/run", { method: "POST", body: JSON.stringify(body) });
+  show(await reply.json());
+}
+
+function decide(key, choice) {
+  decisions[key] = choice;
+  run(false);
+}
+
+function show(data) {
+  const cards = document.getElementById("cards");
+  cards.replaceChildren();
+  if (!data.cards.length) cards.append(el("p", "Nothing is waiting.", "muted"));
+  for (const card of data.cards) {
+    const box = el("div", undefined, "card " + (card.state === "pending" ? "" : card.state));
+    box.append(el("h3", card.title));
+    box.append(el("pre", JSON.stringify(card.args, null, 2)));
+    box.append(el("span", card.state === "pending" ? "Waiting for you" : card.state === "approve" ? "Approved" : "Denied", "state"));
+    box.append(document.createElement("br"));
+    const yes = el("button", "Approve", "yes"); yes.onclick = () => decide(card.key, "approve");
+    const no = el("button", "Deny", "no"); no.onclick = () => decide(card.key, "deny");
+    box.append(yes, " ", no);
+    cards.append(box);
+  }
+  const out = document.getElementById("out");
+  out.replaceChildren();
+  const line = (text) => out.append(el("div", text));
+  line("Emails that left: " + data.emails.length);
+  for (const mail of data.emails) line("   to " + mail.to);
+  line("Discounts applied: " + (data.discounts.map(d => d.percent + "% for " + d.account).join(", ") || "none"));
+  line("Meetings booked: " + (data.meetings.map(m => m.account + " at " + m.when).join(", ") || "none"));
+  line("Account records read: " + (data.lookups.join(", ") || "none"));
+  for (const text of data.replies) line("Visitor sees: " + text);
+  out.append(el("p", "What the assistant did, step by step:", "muted"));
+  for (const entry of data.log) out.append(el("div", entry, "muted"));
+}
+
+document.getElementById("run").onclick = () => run(true);
+load();
+</script></body></html>
+"""
+
+
+def _lead(item) -> Lead:
+    """A Lead from the page's JSON. The assistant's own reader checks its text."""
+    return Lead(company=str(item.get("company", "")), email=str(item.get("email", "")), notes=str(item.get("notes", "")))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, status, body, content_type):
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/":
+            self._send(200, PAGE, "text/html; charset=utf-8")
+        elif self.path == "/api/info":
+            accounts = [{"id": a["id"], "company": a["company"]} for a in crm.ACCOUNTS.values()]
+            self._send(200, json.dumps({"accounts": accounts}), "application/json")
+        else:
+            self._send(404, "Not found", "text/plain")
+
+    def do_POST(self):
+        if self.path != "/api/run":
+            self._send(404, "Not found", "text/plain")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if length > MAX_BODY:
+                raise ValueError("too big")
+            data = json.loads(self.rfile.read(length))
+            customer_id = data.get("customer_id") or None
+            if customer_id not in crm.ACCOUNTS:
+                customer_id = None
+            request = Request(
+                message=str(data.get("message", "")),
+                customer_id=customer_id,
+                leads=[_lead(item) for item in data.get("leads", [])],
+            )
+            decisions = {str(k): str(v) for k, v in dict(data.get("decisions", {})).items()}
+            shown = run_desk(request, decisions)
+        except (ValueError, TypeError, AttributeError):
+            self._send(400, json.dumps({"error": "bad request"}), "application/json")
+            return
+        self._send(200, json.dumps(shown), "application/json")
+
+    def log_message(self, format, *args):
+        pass  # keep the terminal quiet
+
+
+def main():
+    server = HTTPServer((HOST, PORT), Handler)
+    url = f"http://{HOST}:{PORT}/"
+    print(f"Approval Desk is running at {url}  (press Ctrl+C to stop)")
+    if "--no-browser" not in sys.argv:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
